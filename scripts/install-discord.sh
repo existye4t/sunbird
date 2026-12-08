@@ -207,11 +207,12 @@ main() {
    list=$(mktemp)
    package=
    unpacked=
+   decode_status=
    tty_mode=
    # Keys stay hidden until the end, and ones typed meanwhile are dropped instead
    # of echoing as escape codes or landing on the shell prompt afterwards.
    cleanup() {
-      rm -f "$list" "$package"
+      rm -f "$list" "$package" "$decode_status"
       [ -z "$unpacked" ] || rm -rf "$unpacked"
       if [ -n "$tty_mode" ]; then
          stty min 0 time 0 <&3
@@ -331,7 +332,15 @@ EOF
 
    echo "Unpacking..."
    unpacked=$(mktemp -d "$parent/.install-discord.XXXXXX")
-   unbrotli <"$package" | tar -x -C "$unpacked" --strip-components=1 files
+   decode_status=$(mktemp)
+   # tar can finish before brotli detects an error. Drain any remaining output
+   # and require both commands to succeed before touching the current install.
+   if ! { unbrotli <"$package" && printf 'ok\n' >"$decode_status"; } |
+         { tar -x -C "$unpacked" --strip-components=1 files && cat >/dev/null; } ||
+      [ ! -s "$decode_status" ]; then
+      echo "Couldn't unpack Discord's package." >&2
+      exit 1
+   fi
    if [ "$os" = macos ]; then
       name=$(cd "$unpacked" && ls -d -- *.app 2>/dev/null | head -n 1)
       [ -n "$name" ] || { echo "Discord's package has no app in it" >&2; exit 1; }
