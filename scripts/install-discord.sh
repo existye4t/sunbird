@@ -156,6 +156,23 @@ main() {
       printf '%s\n' "$script" | SUNBIRD_CHANNEL=$channel sh -s -- "$@"
    }
 
+   replace_with_backup() {
+      src=$1
+      dest=$2
+      backup=
+      if [ -e "$dest" ]; then
+         backup=$unpacked.old
+         mv "$dest" "$backup"
+      fi
+      if ! mv "$src" "$dest"; then
+         if [ -n "$backup" ] && ! mv "$backup" "$dest"; then
+            echo "Couldn't restore the previous Discord installation. It remains at $backup." >&2
+         fi
+         exit 1
+      fi
+      [ -z "$backup" ] || rm -rf "$backup"
+   }
+
    if [ -n "$uninstall" ]; then
       if [ -n "$installed" ]; then
          if [ "$os" = macos ]; then
@@ -195,7 +212,7 @@ main() {
    # of echoing as escape codes or landing on the shell prompt afterwards.
    cleanup() {
       rm -f "$list" "$package"
-      [ -z "$unpacked" ] || rm -rf "$unpacked" "$unpacked.old"
+      [ -z "$unpacked" ] || rm -rf "$unpacked"
       if [ -n "$tty_mode" ]; then
          stty min 0 time 0 <&3
          dd bs=4096 count=1 <&3 >/dev/null 2>&1
@@ -316,8 +333,7 @@ EOF
          echo "$app is already there and this script didn't install it, so it won't replace it." >&2
          exit 1
       fi
-      [ ! -e "$app" ] || mv "$app" "$unpacked.old"
-      mv "$unpacked/$name" "$app" || { [ ! -e "$unpacked.old" ] || mv "$unpacked.old" "$app"; exit 1; }
+      replace_with_backup "$unpacked/$name" "$app"
       # The app another Discord channel's build installed before.
       [ -z "$installed_app" ] || [ "$installed_app" = "$name" ] || rm -rf "${dir:?}/$installed_app"
       # A Sunbird set up for the old folder starts the app in it until the
@@ -332,8 +348,7 @@ EOF
       echo "Discord $version is at $app"
    else
       echo "$version" >"$unpacked/$stamp"
-      [ ! -e "$dir" ] || mv "$dir" "$unpacked.old"
-      mv "$unpacked" "$dir" || { mv "$unpacked.old" "$dir"; exit 1; }
+      replace_with_backup "$unpacked" "$dir"
       clear_staged
       dir=$(cd "$dir" && pwd)
       echo "Discord $version is in $dir"
