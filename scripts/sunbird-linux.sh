@@ -383,9 +383,18 @@ if [ -n "\$version" ] && { [ "\${1:-}" = --update ] || [ ! -f "\$home/libphoenix
    # skips a preload it can't map, starting Discord without Sunbird.
    tmp=\$(mktemp "\$home/libphoenix.so.XXXXXX")
    if fetch --max-time 60 -o "\$tmp" "\$from" &&
-      [ -n "\$want" ] && [ "\$(crc32 "\$tmp")" = "\$want" ] &&
-      mv "\$tmp" "\$home/libphoenix.so" && echo "\$version" >"\$home/version"; then
-      :
+      [ -n "\$want" ] && [ "\$(crc32 "\$tmp")" = "\$want" ]; then
+      # Stage the version before replacing the loader. Renaming it also works
+      # when the previous version file is read-only.
+      if [ ! -d "\$home/version" ] && printf '%s\\n' "\$version" >"\$tmp.version" &&
+         mv -f "\$tmp" "\$home/libphoenix.so" &&
+         mv -fT "\$tmp.version" "\$home/version"; then
+         :
+      else
+         rm -f "\$tmp" "\$tmp.version"
+         echo "Couldn't install the verified Sunbird loader in \$home." >&2
+         [ "\${1:-}" != --update ] || exit 1
+      fi
    else
       rm -f "\$tmp"
       [ "\${1:-}" != --update ] || exit 1
@@ -505,7 +514,7 @@ Categories=Network;InstantMessaging;
 EOF
 command -v update-desktop-database >/dev/null && update-desktop-database "$data/applications" || true
 
-if [ -n "$launcher_only" ] && [ -f "$home/libphoenix.so" ]; then
+if [ -n "$launcher_only" ]; then
    echo "Sunbird's launcher is refreshed."
    exit 0
 fi
@@ -516,7 +525,7 @@ echo "Downloading Sunbird${channel:+ ($channel)}..."
 if SUNBIRD_CHANNEL=$channel "$home/sunbird" --update; then
    echo "Sunbird is installed. Open \"Sunbird\" from your app menu to start Discord with it."
 else
-   echo "Downloading Sunbird failed. The launcher will retry the next time you open it." >&2
+   echo "Couldn't complete the Sunbird loader update. Run the installer again to retry." >&2
    exit 1
 fi
 echo "It runs Discord from $discord: if you move or replace that file, run this again."
