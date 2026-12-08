@@ -331,6 +331,14 @@ EOF
       app=$(cd "$app" && pwd -P)
       echo "Discord $version is at $app"
    else
+      if [ "$os" = linux ]; then
+         # Package 2.0.2 renamed the executable. Check the extracted package
+         # before replacing the working installation, including with --no-sunbird.
+         for app in bin/discord-phoenix bin/DiscordDevelopment ''; do
+            [ -f "$unpacked/$app" ] && break
+         done
+         [ -n "$app" ] || { echo "Couldn't find Discord's executable in the downloaded package" >&2; exit 1; }
+      fi
       echo "$version" >"$unpacked/$stamp"
       [ ! -e "$dir" ] || mv "$dir" "$unpacked.old"
       mv "$unpacked" "$dir" || { mv "$unpacked.old" "$dir"; exit 1; }
@@ -341,12 +349,7 @@ EOF
    [ -n "$sunbird" ] || exit 0
 
    case $os in
-      linux)
-         # Package 2.0.2 renamed the executable.
-         for app in "$dir/bin/discord-phoenix" "$dir/bin/DiscordDevelopment" ''; do
-            [ -f "$app" ] && break
-         done
-         ;;
+      linux) app=$dir/$app ;;
       macos) ;;
       windows)
          echo "On Windows, install Sunbird with its launcher from $site instead."
