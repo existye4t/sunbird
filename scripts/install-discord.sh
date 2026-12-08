@@ -215,10 +215,10 @@ main() {
    # none, the recommended build is taken.
    if true 2>/dev/null 3<>/dev/tty; then
       exec 3<>/dev/tty
-      echo "Discord Phoenix builds for $os-$arch (arrows to move, Space to select, Enter to install):"
+      echo "Discord Phoenix builds for $os-$arch (arrows to move, Space to select, Enter to install, Esc to cancel):"
       tty_mode=$(stty -g <&3)
       trap 'exit 130' INT TERM
-      stty -icanon -echo min 1 <&3
+      stty -icanon -echo min 1 time 0 <&3
       esc=$(printf '\033')
       printf '\033[?25l' >&3
       while :; do
@@ -234,7 +234,14 @@ main() {
          fi
          key=$(dd bs=1 count=1 <&3 2>/dev/null)
          case $key in
-            "$esc") key=$(dd bs=1 count=2 <&3 2>/dev/null) ;;
+            "$esc")
+               # Arrow keys send two more bytes; Escape alone must not wait
+               # indefinitely for a suffix or consume a later confirmation.
+               stty min 0 time 1 <&3
+               key=$(dd bs=1 count=2 <&3 2>/dev/null)
+               [ -n "$key" ] || exit 1
+               stty min 1 time 0 <&3
+               ;;
          esac
          case $key in
             '') break ;;
