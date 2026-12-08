@@ -23,12 +23,16 @@ set -eu
 site=${SUNBIRD_SITE:-https://assets.sunbird.tools}
 data=${XDG_DATA_HOME:-$HOME/.local/share}
 home=$data/sunbird
+terminal_entry=$HOME/.local/bin/sunbird
 # Discord rewrites this entry on every start while it has X-Discord-AppImage.
 entry=$data/applications/com.discord.libdiscord.desktop
 old_entry=$data/applications/sunbird.desktop
 gate_entry=$data/applications/sunbird-gate-only.desktop
 
 if [ "${1:-}" = --uninstall ]; then
+   if [ -L "$terminal_entry" ] && [ "$(readlink "$terminal_entry")" = "$home/sunbird" ]; then
+      rm -f "$terminal_entry"
+   fi
    # The login entry Sunbird's settings add (`crates/ui-desktop/src/linux.rs`).
    rm -rf "$home" "$entry" "$old_entry" "$gate_entry" "${XDG_CONFIG_HOME:-$HOME/.config}/autostart/sunbird.desktop"
    echo "Sunbird is uninstalled. Discord itself was not changed."
@@ -348,6 +352,17 @@ else
 fi
 chmod +x "$home/sunbird.new"
 mv -f "$home/sunbird.new" "$home/sunbird"
+
+# Expose the installed launcher on desktop-less systems without replacing a
+# command that a package or the user already put there.
+if [ ! -e "$terminal_entry" ] && [ ! -L "$terminal_entry" ]; then
+   mkdir -p "${terminal_entry%/*}" && ln -sT "$home/sunbird" "$terminal_entry" || true
+fi
+if [ -L "$terminal_entry" ] && [ "$(readlink "$terminal_entry")" = "$home/sunbird" ]; then
+   echo "Terminal launcher: $terminal_entry"
+else
+   echo "Terminal launcher: $home/sunbird"
+fi
 # The launcher compares this with the site's installer to know when to
 # replace itself. A piped install has no file to hash, so its first start
 # fetches the installer once.
