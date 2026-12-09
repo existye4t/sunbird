@@ -8,7 +8,6 @@ use phoenix_hook::image::Image;
 
 use crate::{
    Found,
-   GATEWAY_HANDLER_FIELD,
    index::{
       Isa,
       Op,
@@ -106,11 +105,13 @@ impl GatewayRegistry {
    pub fn locate(image: &Image<'_>) -> Result<Self, Error> {
       let mut entries = locate_primary(image)?;
       match walk_flat(image, DOMAIN_SEED) {
-         Ok(domain) => {
-            let table = session_table(image, &domain);
-            merge_entries(&mut entries, domain);
-            if let Some(table) = table {
-               merge_entries(&mut entries, table);
+         Ok(domains) => {
+            for (seed_slot, domain) in domains {
+               let table = session_table(image, &domain, seed_slot);
+               merge_entries(&mut entries, domain);
+               if let Some(table) = table {
+                  merge_entries(&mut entries, table);
+               }
             }
          },
          Err(Error::NotFound { .. }) => {},
@@ -309,34 +310,31 @@ fn stored_results(steps: &[op::Step], isa: Isa) -> HashSet<u64> {
 /// single flat table (Android) and one or more per-domain descriptor tables
 /// (Desktop `libdiscord`).
 fn locate_primary(image: &Image<'_>) -> Result<Vec<GatewayEntry>, Error> {
-   let mut seeds = table_entries(image, SEED, GATEWAY_HANDLER_FIELD);
-   seeds.sort_unstable();
-   seeds.dedup();
+   let seeds = table_entries(image, SEED);
    if seeds.is_empty() {
       return Err(Error::NotFound { seed: SEED });
    }
 
    // Try walking domain descriptor tables anchored at each seed slice first.
+   // Desktop builds can also keep flat split tables holding `SEED`, which
+   // `walk_split` merges separately.
    let mut domain_entries = Vec::new();
-   let mut all_domains = true;
-   for &(slot, _) in &seeds {
+   for &slot in &seeds {
       let slice_start = walk_slice_start(image, slot);
-      let Some(found) = walk_domains_from_slice(image, slice_start, Descriptor::WithId) else {
-         all_domains = false;
-         break;
-      };
-      merge_entries(&mut domain_entries, found);
+      if let Some(found) = walk_domains_from_slice(image, slice_start, Descriptor::WithId) {
+         merge_entries(&mut domain_entries, found);
+      }
    }
-   if all_domains && !domain_entries.is_empty() {
+   if !domain_entries.is_empty() {
       return Ok(domain_entries);
    }
 
    match seeds.as_slice() {
-      [(slot, _)] => Ok(walk_from_slot(image, *slot)),
+      [slot] => Ok(walk_from_slot(image, *slot)),
       _ => {
          Err(Error::Ambiguous {
             seed:  SEED,
-            slots: seeds.iter().map(|(slot, _)| *slot).collect(),
+            slots: seeds,
          })
       },
    }
@@ -400,56 +398,47 @@ fn walk_from_slot(image: &Image<'_>, start: usize) -> Vec<GatewayEntry> {
       .collect()
 }
 
-fn walk_flat(image: &Image<'_>, seed: &'static str) -> Result<Vec<GatewayEntry>, Error> {
-   let mut seeds = table_entries(image, seed, 2 * image.pointer_width);
-   seeds.sort_unstable();
-   seeds.dedup();
-   match seeds.as_slice() {
-      [(slot, _)] => Ok(walk_from_slot(image, *slot)),
-      [] => Err(Error::NotFound { seed }),
-      _ => {
-         Err(Error::Ambiguous {
-            seed,
-            slots: seeds.iter().map(|(slot, _)| *slot).collect(),
-         })
-      },
+/// Every flat table holding `seed`, paired with its seed slot. Desktop builds
+/// can emit duplicate copies of a table across codegen units, sharing or
+/// duplicating the event-name string.
+fn walk_flat(
+   image: &Image<'_>,
+   seed: &'static str,
+) -> Result<Vec<(usize, Vec<GatewayEntry>)>, Error> {
+   let seeds = table_entries(image, seed);
+   if seeds.is_empty() {
+      return Err(Error::NotFound { seed });
    }
+   Ok(seeds
+      .into_iter()
+      .map(|slot| (slot, walk_from_slot(image, slot)))
+      .collect())
 }
 
 /// Every flat table holding [`SPLIT_SEED`]. macOS and Windows keep two copies,
 /// each naming the event through its own copy of the string, and dispatch
 /// through the second.
 fn walk_split(image: &Image<'_>) -> Vec<Vec<GatewayEntry>> {
-   let ptr_size = image.pointer_width;
-   let mut slots = image
-      .find_bytes_iter(SPLIT_SEED.as_bytes())
-      .flat_map(|string| image.pointers_to(string))
-      .filter(|&slot| {
-         image.read_usize(slot + ptr_size) == Some(SPLIT_SEED.len())
-            && image
-               .read_usize(slot + 2 * ptr_size)
-               .is_some_and(|code| image.is_function(code))
-      })
-      .collect::<Vec<_>>();
-   slots.sort_unstable();
-   slots.dedup();
-   slots
+   table_entries(image, SPLIT_SEED)
       .into_iter()
       .map(|slot| walk_from_slot(image, slot))
       .collect()
 }
 
-/// The [`Descriptor::WithoutId`] table holding the [`DOMAIN_SEED`] record
-/// that `domain` (its flat walk) found. The flat walk can run into the slice
-/// before the session one, so each record up to the seed is tried as the
-/// slice start, and a table counts only if it holds the seed's own slot.
-fn session_table(image: &Image<'_>, domain: &[GatewayEntry]) -> Option<Vec<GatewayEntry>> {
-   let seed = domain.iter().find(|entry| entry.name == DOMAIN_SEED)?;
-   let seed_slot = *seed.slots.first()?;
+/// The [`Descriptor::WithoutId`] table holding the [`DOMAIN_SEED`] record at
+/// `seed_slot` that `domain` (its flat walk) found. The flat walk can run into
+/// the slice before the session one, so each record up to `seed_slot` is tried
+/// as the slice start, and a table counts only if it holds `seed_slot`.
+fn session_table(
+   image: &Image<'_>,
+   domain: &[GatewayEntry],
+   seed_slot: usize,
+) -> Option<Vec<GatewayEntry>> {
    domain
       .iter()
       .filter_map(|entry| entry.slots.first().copied())
       .filter(|&slot| slot <= seed_slot)
+      .rev()
       .filter_map(|slot| walk_domains_from_slice(image, slot, Descriptor::WithoutId))
       .find(|table| {
          table
@@ -541,31 +530,509 @@ fn domain_entries(image: &Image<'_>, addr: usize, layout: Descriptor) -> Option<
    Some(out)
 }
 
-/// `(slot, code)` for every `{name ptr, name len, ...}` entry named `key` whose
-/// pointer `field` bytes in starts a function.
-fn table_entries(image: &Image<'_>, key: &str, field: usize) -> Vec<(usize, usize)> {
+/// Sorted, deduplicated slot addresses for every `{name ptr, name len, handler}`
+/// entry named `key` whose handler starts a function.
+fn table_entries(image: &Image<'_>, key: &str) -> Vec<usize> {
    let ptr_size = image.pointer_width;
-   let field = if field == GATEWAY_HANDLER_FIELD {
-      2 * ptr_size
-   } else {
-      field
-   };
-   let mut out = Vec::new();
+   let mut slots = Vec::new();
    for string in image.find_bytes_iter(key.as_bytes()) {
       for slot in image.pointers_to(string) {
          if image.read_usize(slot + ptr_size) != Some(key.len()) {
             continue;
          }
-         let Some(code) = image.read_usize(slot + field) else {
-            continue;
-         };
-         if image.is_function(code) {
-            out.push((slot, code));
+         if image
+            .read_usize(slot + 2 * ptr_size)
+            .is_some_and(|code| image.is_function(code))
+         {
+            slots.push(slot);
          }
       }
-      if !out.is_empty() {
-         break;
+   }
+   slots.sort_unstable();
+   slots.dedup();
+   slots
+}
+
+#[cfg(test)]
+mod tests {
+   use std::borrow::Cow;
+
+   use phoenix_hook::image::{
+      DataHits,
+      Format,
+      Segment,
+   };
+
+   use super::*;
+
+   const CODE_BASE: usize = 0x1000;
+   const DATA_BASE: usize = 0x10_0000;
+   const WORD: usize = 8;
+
+   struct Fixture {
+      data: Vec<u8>,
+   }
+
+   impl Fixture {
+      const fn new() -> Self {
+         Self { data: Vec::new() }
+      }
+
+      fn align(&mut self) {
+         let rem = self.data.len() % WORD;
+         if rem != 0 {
+            self.data.resize(self.data.len() + (WORD - rem), 0);
+         }
+      }
+
+      fn pad_word(&mut self) {
+         self.align();
+         self.push_word(0);
+      }
+
+      fn push_word(&mut self, value: usize) -> usize {
+         self.align();
+         let addr = DATA_BASE + self.data.len();
+         self.data.extend_from_slice(&(value as u64).to_le_bytes());
+         addr
+      }
+
+      fn push_str(&mut self, text: &str) -> (usize, usize) {
+         let addr = DATA_BASE + self.data.len();
+         self.data.extend_from_slice(text.as_bytes());
+         self.data.push(0);
+         (addr, text.len())
+      }
+
+      fn push_slice(&mut self, entries: &[((usize, usize), usize)]) -> (usize, Vec<usize>) {
+         self.align();
+         let start = DATA_BASE + self.data.len();
+         let mut slots = Vec::with_capacity(entries.len());
+         for &((name_ptr, name_len), handler) in entries {
+            let slot = self.push_word(name_ptr);
+            self.push_word(name_len);
+            self.push_word(handler);
+            slots.push(slot);
+         }
+         (start, slots)
+      }
+
+      fn push_with_id_table(&mut self, domains: &[((usize, usize), usize, usize, usize)]) {
+         self.pad_word();
+         for &((name_ptr, name_len), id, slice_ptr, slice_len) in domains {
+            self.push_word(name_ptr);
+            self.push_word(name_len);
+            self.push_word(id);
+            self.push_word(slice_ptr);
+            self.push_word(slice_len);
+         }
+         self.pad_word();
+      }
+
+      fn push_without_id_table(&mut self, domains: &[((usize, usize), usize, usize)]) {
+         self.pad_word();
+         for &((name_ptr, name_len), slice_ptr, slice_len) in domains {
+            self.push_word(name_ptr);
+            self.push_word(name_len);
+            self.push_word(slice_ptr);
+            self.push_word(slice_len);
+         }
+         self.pad_word();
+      }
+
+      fn into_image(self) -> Image<'static> {
+         Image {
+            path:            String::new(),
+            format:          Format::Pe,
+            build_id:        None,
+            segments:        vec![
+               Segment {
+                  addr:       CODE_BASE,
+                  bytes:      Cow::Owned(vec![0xC3; 0x1000]),
+                  executable: true,
+                  writable:   false,
+               },
+               Segment {
+                  addr:       DATA_BASE,
+                  bytes:      Cow::Owned(self.data),
+                  executable: false,
+                  writable:   false,
+               },
+            ],
+            eh_frame_hdr:    None,
+            arm_exidx:       None,
+            pdata:           None,
+            pointer_width:   WORD,
+            function_starts: None,
+            data_hits:       DataHits::default(),
+         }
       }
    }
-   out
+
+   fn entry_of<'a>(registry: &'a GatewayRegistry, name: &str) -> &'a GatewayEntry {
+      let id = registry.id(name).unwrap_or_else(|| panic!("missing {name}"));
+      registry.entry(id)
+   }
+
+   #[test]
+   fn single_ready_supplemental_flat_table() {
+      let mut fixture = Fixture::new();
+      let msg_create = fixture.push_str("MESSAGE_CREATE");
+      let ready_supp = fixture.push_str("READY_SUPPLEMENTAL");
+      let resumed = fixture.push_str("RESUMED");
+
+      fixture.pad_word();
+      let (_, primary_slots) = fixture.push_slice(&[(msg_create, CODE_BASE + 0x10)]);
+      fixture.pad_word();
+      let (_, domain_slots) = fixture.push_slice(&[
+         (ready_supp, CODE_BASE + 0x20),
+         (resumed, CODE_BASE + 0x30),
+      ]);
+      fixture.pad_word();
+
+      let image = fixture.into_image();
+      let registry = GatewayRegistry::locate(&image).expect("locates registry");
+
+      assert_eq!(entry_of(&registry, "MESSAGE_CREATE").slots, primary_slots);
+      assert_eq!(entry_of(&registry, "MESSAGE_CREATE").handler, CODE_BASE + 0x10);
+      assert_eq!(
+         entry_of(&registry, "READY_SUPPLEMENTAL").slots,
+         vec![domain_slots[0]]
+      );
+      assert_eq!(
+         entry_of(&registry, "READY_SUPPLEMENTAL").handler,
+         CODE_BASE + 0x20
+      );
+      assert_eq!(entry_of(&registry, "RESUMED").slots, vec![domain_slots[1]]);
+      assert_eq!(entry_of(&registry, "RESUMED").handler, CODE_BASE + 0x30);
+   }
+
+   #[test]
+   fn duplicate_ready_supplemental_sharing_string_merges_slots() {
+      let mut fixture = Fixture::new();
+      let msg_create = fixture.push_str("MESSAGE_CREATE");
+      let ready_supp = fixture.push_str("READY_SUPPLEMENTAL");
+      let resumed = fixture.push_str("RESUMED");
+
+      fixture.pad_word();
+      fixture.push_slice(&[(msg_create, CODE_BASE + 0x10)]);
+      fixture.pad_word();
+      let (_, copy_a) = fixture.push_slice(&[
+         (ready_supp, CODE_BASE + 0x20),
+         (resumed, CODE_BASE + 0x30),
+      ]);
+      fixture.pad_word();
+      let (_, copy_b) = fixture.push_slice(&[
+         (ready_supp, CODE_BASE + 0x20),
+         (resumed, CODE_BASE + 0x30),
+      ]);
+      fixture.pad_word();
+
+      let image = fixture.into_image();
+      let registry = GatewayRegistry::locate(&image).expect("merges duplicate domain tables");
+
+      assert_eq!(
+         entry_of(&registry, "READY_SUPPLEMENTAL").slots,
+         vec![copy_a[0], copy_b[0]]
+      );
+      assert_eq!(
+         entry_of(&registry, "READY_SUPPLEMENTAL").handler,
+         CODE_BASE + 0x20
+      );
+      assert_eq!(
+         entry_of(&registry, "RESUMED").slots,
+         vec![copy_a[1], copy_b[1]]
+      );
+   }
+
+   #[test]
+   fn duplicate_ready_supplemental_with_distinct_strings_merges_slots() {
+      let mut fixture = Fixture::new();
+      let msg_create = fixture.push_str("MESSAGE_CREATE");
+      let ready_supp_a = fixture.push_str("READY_SUPPLEMENTAL");
+      let resumed_a = fixture.push_str("RESUMED");
+      let ready_supp_b = fixture.push_str("READY_SUPPLEMENTAL");
+      let resumed_b = fixture.push_str("RESUMED");
+
+      fixture.pad_word();
+      fixture.push_slice(&[(msg_create, CODE_BASE + 0x10)]);
+      fixture.pad_word();
+      let (_, copy_a) = fixture.push_slice(&[
+         (ready_supp_a, CODE_BASE + 0x20),
+         (resumed_a, CODE_BASE + 0x30),
+      ]);
+      fixture.pad_word();
+      let (_, copy_b) = fixture.push_slice(&[
+         (ready_supp_b, CODE_BASE + 0x20),
+         (resumed_b, CODE_BASE + 0x30),
+      ]);
+      fixture.pad_word();
+
+      let image = fixture.into_image();
+      let registry =
+         GatewayRegistry::locate(&image).expect("merges tables across distinct strings");
+
+      assert_eq!(
+         entry_of(&registry, "READY_SUPPLEMENTAL").slots,
+         vec![copy_a[0], copy_b[0]]
+      );
+      assert_eq!(
+         entry_of(&registry, "RESUMED").slots,
+         vec![copy_a[1], copy_b[1]]
+      );
+   }
+
+   #[test]
+   fn duplicate_session_tables_merge_without_id_domains() {
+      let mut fixture = Fixture::new();
+      let msg_create = fixture.push_str("MESSAGE_CREATE");
+      let ready_supp_a = fixture.push_str("READY_SUPPLEMENTAL");
+      let ready_supp_b = fixture.push_str("READY_SUPPLEMENTAL");
+      let resumed = fixture.push_str("RESUMED");
+      let settings_event = fixture.push_str("USER_SETTINGS_PROTO_UPDATE");
+      let session_name = fixture.push_str("session");
+      let settings_name = fixture.push_str("settings");
+
+      fixture.pad_word();
+      fixture.push_slice(&[(msg_create, CODE_BASE + 0x10)]);
+
+      fixture.pad_word();
+      let (session_ptr_a, session_slots_a) = fixture.push_slice(&[
+         (ready_supp_a, CODE_BASE + 0x20),
+         (resumed, CODE_BASE + 0x30),
+      ]);
+      fixture.pad_word();
+      let (settings_ptr_a, settings_slots_a) =
+         fixture.push_slice(&[(settings_event, CODE_BASE + 0x40)]);
+      fixture.push_without_id_table(&[
+         (session_name, session_ptr_a, 2),
+         (settings_name, settings_ptr_a, 1),
+      ]);
+
+      fixture.pad_word();
+      let (session_ptr_b, session_slots_b) = fixture.push_slice(&[
+         (ready_supp_b, CODE_BASE + 0x20),
+         (resumed, CODE_BASE + 0x30),
+      ]);
+      fixture.pad_word();
+      let (settings_ptr_b, settings_slots_b) =
+         fixture.push_slice(&[(settings_event, CODE_BASE + 0x40)]);
+      fixture.push_without_id_table(&[
+         (session_name, session_ptr_b, 2),
+         (settings_name, settings_ptr_b, 1),
+      ]);
+
+      let image = fixture.into_image();
+      let registry = GatewayRegistry::locate(&image).expect("merges duplicate session tables");
+
+      assert_eq!(
+         entry_of(&registry, "READY_SUPPLEMENTAL").slots,
+         vec![session_slots_a[0], session_slots_b[0]]
+      );
+      assert_eq!(
+         entry_of(&registry, "RESUMED").slots,
+         vec![session_slots_a[1], session_slots_b[1]]
+      );
+      assert_eq!(
+         entry_of(&registry, "USER_SETTINGS_PROTO_UPDATE").slots,
+         vec![settings_slots_a[0], settings_slots_b[0]]
+      );
+   }
+
+   #[test]
+   fn duplicate_session_tables_with_adjacent_slices_find_both_descriptors() {
+      let mut fixture = Fixture::new();
+      let msg_create = fixture.push_str("MESSAGE_CREATE");
+      let ready_supp = fixture.push_str("READY_SUPPLEMENTAL");
+      let resumed = fixture.push_str("RESUMED");
+      let settings_event = fixture.push_str("USER_SETTINGS_PROTO_UPDATE");
+      let session_name = fixture.push_str("session");
+      let settings_name = fixture.push_str("settings");
+
+      fixture.pad_word();
+      fixture.push_slice(&[(msg_create, CODE_BASE + 0x10)]);
+
+      // Place both session slices back to back with no padding so `walk_from_slot`
+      // walks across both copies in one contiguous run.
+      fixture.pad_word();
+      let (session_ptr_a, session_slots_a) = fixture.push_slice(&[
+         (ready_supp, CODE_BASE + 0x20),
+         (resumed, CODE_BASE + 0x30),
+      ]);
+      let (session_ptr_b, session_slots_b) = fixture.push_slice(&[
+         (ready_supp, CODE_BASE + 0x20),
+         (resumed, CODE_BASE + 0x30),
+      ]);
+      fixture.pad_word();
+
+      let (settings_ptr_a, settings_slots_a) =
+         fixture.push_slice(&[(settings_event, CODE_BASE + 0x40)]);
+      fixture.pad_word();
+      let (settings_ptr_b, settings_slots_b) =
+         fixture.push_slice(&[(settings_event, CODE_BASE + 0x40)]);
+
+      fixture.push_without_id_table(&[
+         (session_name, session_ptr_a, 2),
+         (settings_name, settings_ptr_a, 1),
+      ]);
+      fixture.push_without_id_table(&[
+         (session_name, session_ptr_b, 2),
+         (settings_name, settings_ptr_b, 1),
+      ]);
+
+      let image = fixture.into_image();
+      let registry = GatewayRegistry::locate(&image).expect("finds both adjacent session tables");
+
+      assert_eq!(
+         entry_of(&registry, "READY_SUPPLEMENTAL").slots,
+         vec![session_slots_a[0], session_slots_b[0]]
+      );
+      assert_eq!(
+         entry_of(&registry, "USER_SETTINGS_PROTO_UPDATE").slots,
+         vec![settings_slots_a[0], settings_slots_b[0]]
+      );
+   }
+
+   #[test]
+   fn duplicate_ready_supplemental_with_different_handlers_keeps_consistent_slots() {
+      let mut fixture = Fixture::new();
+      let msg_create = fixture.push_str("MESSAGE_CREATE");
+      let ready_supp = fixture.push_str("READY_SUPPLEMENTAL");
+      let resumed = fixture.push_str("RESUMED");
+      let only_first = fixture.push_str("ONLY_FIRST");
+      let only_second = fixture.push_str("ONLY_SECOND");
+
+      fixture.pad_word();
+      fixture.push_slice(&[(msg_create, CODE_BASE + 0x10)]);
+      fixture.pad_word();
+      let (_, copy_a) = fixture.push_slice(&[
+         (ready_supp, CODE_BASE + 0x20),
+         (resumed, CODE_BASE + 0x30),
+         (only_first, CODE_BASE + 0x40),
+      ]);
+      fixture.pad_word();
+      let (_, copy_b) = fixture.push_slice(&[
+         (ready_supp, CODE_BASE + 0x28),
+         (resumed, CODE_BASE + 0x30),
+         (only_second, CODE_BASE + 0x50),
+      ]);
+      fixture.pad_word();
+
+      let image = fixture.into_image();
+      let registry =
+         GatewayRegistry::locate(&image).expect("locates tables with differing handlers");
+
+      // Every slot on an entry must hold that entry's handler so `gateway::swap`
+      // does not fail with SwapConflict.
+      assert_eq!(
+         entry_of(&registry, "READY_SUPPLEMENTAL").handler,
+         CODE_BASE + 0x20
+      );
+      assert_eq!(
+         entry_of(&registry, "READY_SUPPLEMENTAL").slots,
+         vec![copy_a[0]]
+      );
+      assert_eq!(
+         entry_of(&registry, "RESUMED").slots,
+         vec![copy_a[1], copy_b[1]]
+      );
+      assert_eq!(entry_of(&registry, "ONLY_FIRST").slots, vec![copy_a[2]]);
+      assert_eq!(entry_of(&registry, "ONLY_SECOND").slots, vec![copy_b[2]]);
+   }
+
+   #[test]
+   fn missing_tables_return_not_found() {
+      let mut fixture = Fixture::new();
+      let msg_create = fixture.push_str("MESSAGE_CREATE");
+      fixture.pad_word();
+      fixture.push_slice(&[(msg_create, CODE_BASE + 0x10)]);
+      fixture.pad_word();
+
+      let image = fixture.into_image();
+      assert!(matches!(
+         walk_flat(&image, DOMAIN_SEED),
+         Err(Error::NotFound { seed: DOMAIN_SEED })
+      ));
+      let registry = GatewayRegistry::locate(&image).expect("primary table alone still succeeds");
+      assert!(registry.id(SEED).is_some());
+      assert!(registry.id(DOMAIN_SEED).is_none());
+
+      let empty = Fixture::new().into_image();
+      assert!(matches!(
+         GatewayRegistry::locate(&empty),
+         Err(Error::NotFound { seed: SEED })
+      ));
+   }
+
+   #[test]
+   fn macos_domain_and_split_tables_with_distinct_strings() {
+      let mut fixture = Fixture::new();
+      // Place the split table's MESSAGE_CREATE string before the domain table's
+      // copy so `locate_primary` must inspect every string hit.
+      let split_msg_create_a = fixture.push_str("MESSAGE_CREATE");
+      let split_msg_update_a = fixture.push_str("MESSAGE_UPDATE");
+      let split_msg_create_b = fixture.push_str("MESSAGE_CREATE");
+      let split_msg_update_b = fixture.push_str("MESSAGE_UPDATE");
+      let domain_msg_create = fixture.push_str("MESSAGE_CREATE");
+      let guild_create = fixture.push_str("GUILD_CREATE");
+      let messages_domain = fixture.push_str("messages");
+      let guilds_domain = fixture.push_str("guilds");
+
+      fixture.pad_word();
+      let (_, split_a) = fixture.push_slice(&[
+         (split_msg_create_a, CODE_BASE + 0x20),
+         (split_msg_update_a, CODE_BASE + 0x30),
+      ]);
+      fixture.pad_word();
+      let (_, split_b) = fixture.push_slice(&[
+         (split_msg_create_b, CODE_BASE + 0x20),
+         (split_msg_update_b, CODE_BASE + 0x30),
+      ]);
+      fixture.pad_word();
+      let (msg_slice_ptr, _) = fixture.push_slice(&[(domain_msg_create, CODE_BASE + 0x10)]);
+      fixture.pad_word();
+      let (guild_slice_ptr, guild_slots) = fixture.push_slice(&[(guild_create, CODE_BASE + 0x40)]);
+      fixture.push_with_id_table(&[
+         (messages_domain, 1, msg_slice_ptr, 1),
+         (guilds_domain, 2, guild_slice_ptr, 1),
+      ]);
+
+      let image = fixture.into_image();
+      let registry = GatewayRegistry::locate(&image).expect("locates domain and split tables");
+
+      assert_eq!(entry_of(&registry, "GUILD_CREATE").slots, guild_slots);
+      assert_eq!(entry_of(&registry, "MESSAGE_CREATE").handler, CODE_BASE + 0x20);
+      assert_eq!(
+         entry_of(&registry, "MESSAGE_CREATE").slots,
+         vec![split_a[0], split_b[0]]
+      );
+      assert_eq!(
+         entry_of(&registry, "MESSAGE_UPDATE").slots,
+         vec![split_a[1], split_b[1]]
+      );
+   }
+
+   #[test]
+   fn ambiguous_flat_primary_tables_still_error() {
+      let mut fixture = Fixture::new();
+      let msg_create = fixture.push_str("MESSAGE_CREATE");
+
+      fixture.pad_word();
+      let (_, copy_a) = fixture.push_slice(&[(msg_create, CODE_BASE + 0x10)]);
+      fixture.pad_word();
+      let (_, copy_b) = fixture.push_slice(&[(msg_create, CODE_BASE + 0x10)]);
+      fixture.pad_word();
+
+      let image = fixture.into_image();
+      let err = GatewayRegistry::locate(&image)
+         .err()
+         .expect("duplicate flat primary tables should be ambiguous");
+      match err {
+         Error::Ambiguous { seed, slots } => {
+            assert_eq!(seed, SEED);
+            assert_eq!(slots, vec![copy_a[0], copy_b[0]]);
+         },
+         Error::NotFound { .. } => panic!("expected Ambiguous, got {err}"),
+      }
+   }
 }
