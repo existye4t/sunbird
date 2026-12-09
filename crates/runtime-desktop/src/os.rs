@@ -260,6 +260,7 @@ mod linux {
       ffi::{
          CStr,
          c_char,
+         c_int,
          c_void,
       },
       ptr::NonNull,
@@ -511,14 +512,57 @@ mod linux {
 
    /// `gst_caps_from_string(text)`.
    type CapsFromStringFn = unsafe extern "C" fn(*const c_char) -> *mut c_void;
+   /// `gst_uri_protocol_is_supported(type, protocol)`.
+   type UriProtocolSupportedFn = unsafe extern "C" fn(c_int, *const c_char) -> c_int;
+   /// `g_tls_backend_get_default()`.
+   type TlsBackendDefaultFn = unsafe extern "C" fn() -> *mut c_void;
+   /// `g_tls_backend_supports_tls(backend)`.
+   type TlsBackendSupportsFn = unsafe extern "C" fn(*mut c_void) -> c_int;
+
+   const GST_URI_SINK: c_int = 1;
+   const GST_URI_SRC: c_int = 2;
 
    static CAPS_FROM_STRING: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
+   static URI_PROTOCOL_SUPPORTED: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
+   static GIO_TLS_SUPPORTED: OnceLock<bool> = OnceLock::new();
 
-   /// Lets the zero-copy video sink take frames in system memory as well, so
-   /// a stream only a software fallback decodes negotiates instead of
-   /// playbin skipping the decoder as incompatible with the sink. Hardware
-   /// decoders still take the DMA-BUF caps, which come first.
-   fn offer_system_frames() {
+   fn attach_gst_hook(
+      lib: *mut c_void,
+      symbol: &CStr,
+      detour: *mut c_void,
+      slot: &'static AtomicPtr<c_void>,
+      label: &str,
+   ) {
+      // SAFETY: `lib` is a live `dlopen` handle for `libgstreamer-1.0.so.0` and
+      // `symbol` is NUL-terminated.
+      let target = NonNull::new(unsafe { libc::dlsym(lib, symbol.as_ptr()) });
+      let Some(target) = target else {
+         log::warn!(
+            "desktop video: libgstreamer has no {}",
+            symbol.to_string_lossy()
+         );
+         return;
+      };
+      let Some(detour) = NonNull::new(detour) else {
+         return;
+      };
+      // SAFETY: called from `prepare` before Discord's threads run; each detour
+      // matches the target's C ABI and loads the trampoline from `slot`, which
+      // sunhook populates before patching the entry point.
+      match unsafe { Inline::attach_into(target, detour, slot) } {
+         Ok(_) => log::info!("desktop video: {label}"),
+         Err(err) => log::warn!("desktop video: {err}"),
+      }
+   }
+
+   /// Hooks `libgstreamer-1.0.so.0` for Linux playback fixes:
+   /// - offers system-memory `NV12`/`I420` alongside `DMA_DRM` on the zero-copy
+   ///   sink so software fallbacks (`avdec_h264`) still negotiate;
+   /// - answers HTTP/HTTPS `gst_uri_protocol_is_supported(GST_URI_SINK, ...)`
+   ///   queries with `GST_URI_SRC` (gated on GIO TLS for HTTPS) because
+   ///   Discord checks `GST_URI_SINK` (`1`) instead of `GST_URI_SRC` (`2`) and
+   ///   otherwise downloads whole remote MP4s before starting playback.
+   fn install_gst_hooks() {
       // SAFETY: a NUL-terminated name; Discord plays video through the same
       // library, so this only loads it earlier.
       let lib = unsafe { libc::dlopen(c"libgstreamer-1.0.so.0".as_ptr(), libc::RTLD_NOW) };
@@ -526,20 +570,93 @@ mod linux {
          log::info!("desktop video: no libgstreamer, zero-copy caps stay");
          return;
       }
-      // SAFETY: a live handle and a NUL-terminated name.
-      let target = NonNull::new(unsafe { libc::dlsym(lib, c"gst_caps_from_string".as_ptr()) });
-      let detour = NonNull::new((caps_from_string_detour as *const ()).cast_mut().cast());
-      let (Some(target), Some(detour)) = (target, detour) else {
-         log::warn!("desktop video: libgstreamer has no gst_caps_from_string");
-         return;
-      };
-      // SAFETY: from `prepare`, before Discord's threads run; the detour has
-      // the target's C signature and reads the original from the slot sunhook
-      // fills before the jump.
-      match unsafe { Inline::attach_into(target, detour, &CAPS_FROM_STRING) } {
-         Ok(_) => log::info!("desktop video: zero-copy sink also takes system memory"),
-         Err(err) => log::warn!("desktop video: {err}"),
+      attach_gst_hook(
+         lib,
+         c"gst_caps_from_string",
+         (caps_from_string_detour as *const ()).cast_mut().cast(),
+         &CAPS_FROM_STRING,
+         "zero-copy sink also takes system memory",
+      );
+      attach_gst_hook(
+         lib,
+         c"gst_uri_protocol_is_supported",
+         (uri_protocol_supported_detour as *const ()).cast_mut().cast(),
+         &URI_PROTOCOL_SUPPORTED,
+         "HTTP/HTTPS source check corrects GST_URI_SINK query",
+      );
+   }
+
+   fn probe_gio_tls() -> bool {
+      // SAFETY: NUL-terminated shared object name loaded read-only when probing
+      // GStreamer HTTPS TLS availability.
+      let lib = unsafe { libc::dlopen(c"libgio-2.0.so.0".as_ptr(), libc::RTLD_LAZY) };
+      if lib.is_null() {
+         log::warn!("desktop video: no libgio-2.0, keeping HTTP download fallback for HTTPS");
+         return false;
       }
+      // SAFETY: `lib` is a live handle and symbol names are NUL-terminated.
+      let get_default = unsafe { libc::dlsym(lib, c"g_tls_backend_get_default".as_ptr()) };
+      // SAFETY: as above.
+      let supports_tls = unsafe { libc::dlsym(lib, c"g_tls_backend_supports_tls".as_ptr()) };
+      if get_default.is_null() || supports_tls.is_null() {
+         log::warn!("desktop video: libgio missing GTlsBackend symbols");
+         return false;
+      }
+      // SAFETY: pointers come from `dlsym` on `libgio-2.0.so.0` and match GIO's C
+      // signatures (`g_tls_backend_get_default` / `g_tls_backend_supports_tls`).
+      let supported = unsafe {
+         let get_default: TlsBackendDefaultFn = std::mem::transmute(get_default);
+         let supports_tls: TlsBackendSupportsFn = std::mem::transmute(supports_tls);
+         let backend = get_default();
+         !backend.is_null() && supports_tls(backend) != 0
+      };
+      if !supported {
+         log::warn!("desktop video: GIO reports no TLS backend, keeping download fallback");
+      }
+      supported
+   }
+
+   fn gio_tls_supported() -> bool {
+      *GIO_TLS_SUPPORTED.get_or_init(probe_gio_tls)
+   }
+
+   pub(super) fn should_redirect_http_sink_query(
+      uri_type: c_int,
+      protocol: &[u8],
+      tls_supported: impl FnOnce() -> bool,
+   ) -> bool {
+      if uri_type != GST_URI_SINK {
+         return false;
+      }
+      if protocol.eq_ignore_ascii_case(b"http") {
+         return true;
+      }
+      protocol.eq_ignore_ascii_case(b"https") && tls_supported()
+   }
+
+   unsafe extern "C" fn uri_protocol_supported_detour(
+      uri_type: c_int,
+      protocol: *const c_char,
+   ) -> c_int {
+      // SAFETY: sunhook stores the trampoline before the jump goes in.
+      let original = unsafe {
+         std::mem::transmute::<*mut c_void, UriProtocolSupportedFn>(
+            URI_PROTOCOL_SUPPORTED.load(Ordering::Acquire),
+         )
+      };
+      // SAFETY: forwards Discord's arguments unchanged.
+      let supported = unsafe { original(uri_type, protocol) };
+      if supported != 0 || protocol.is_null() {
+         return supported;
+      }
+      // SAFETY: `protocol` is non-null and GStreamer URI protocols are NUL-terminated.
+      let proto = unsafe { CStr::from_ptr(protocol) }.to_bytes();
+      if should_redirect_http_sink_query(uri_type, proto, gio_tls_supported) {
+         // SAFETY: `protocol` is a live NUL-terminated C string and `GST_URI_SRC`
+         // is the valid `GstURIType` enumerator for URI source handlers.
+         return unsafe { original(GST_URI_SRC, protocol) };
+      }
+      0
    }
 
    unsafe extern "C" fn caps_from_string_detour(text: *const c_char) -> *mut c_void {
@@ -698,7 +815,7 @@ mod linux {
       fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
          skip_va_scaler(image, ix);
          allow_avdec_h264(image, ix);
-         offer_system_frames();
+         install_gst_hooks();
          install_primary_display(image, ix);
          let found = crate::located::WAYLAND_FRAME.get(ix);
          let found = match found {
@@ -908,5 +1025,21 @@ mod macos {
       fn primary_held() -> Option<bool> {
          None
       }
+   }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+   use super::linux::should_redirect_http_sink_query;
+
+   #[test]
+   fn redirects_only_http_and_tls_https_sink_queries() {
+      assert!(should_redirect_http_sink_query(1, b"http", || false));
+      assert!(should_redirect_http_sink_query(1, b"HTTP", || false));
+      assert!(should_redirect_http_sink_query(1, b"https", || true));
+      assert!(!should_redirect_http_sink_query(1, b"https", || false));
+      assert!(!should_redirect_http_sink_query(2, b"https", || true));
+      assert!(!should_redirect_http_sink_query(0, b"http", || true));
+      assert!(!should_redirect_http_sink_query(1, b"file", || true));
    }
 }
