@@ -335,9 +335,9 @@ EOF
          # Package 2.0.2 renamed the executable. Check the extracted package
          # before replacing the working installation, including with --no-sunbird.
          for app in bin/discord-phoenix bin/DiscordDevelopment ''; do
-            [ -f "$unpacked/$app" ] && break
+            [ -f "$unpacked/$app" ] && [ -x "$unpacked/$app" ] && break
          done
-         [ -n "$app" ] || { echo "Couldn't find Discord's executable in the downloaded package" >&2; exit 1; }
+         [ -n "$app" ] || { echo "The downloaded package has no runnable Discord executable" >&2; exit 1; }
       fi
       echo "$version" >"$unpacked/$stamp"
       [ ! -e "$dir" ] || mv "$dir" "$unpacked.old"
